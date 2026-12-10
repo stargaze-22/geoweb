@@ -1,0 +1,41 @@
+# Optional GitHub Actions deployment workflow.
+# If you connect this repository directly in the Cloudflare Dashboard (Workers & Pages -> Workers Builds),
+# Cloudflare deploys automatically on every push without needing this workflow.
+# To deploy via GitHub Actions instead, add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in
+# GitHub Repository Settings -> Secrets and variables -> Actions, then enable push triggers below.
+
+name: Deploy to Cloudflare Workers
+
+on:
+  workflow_dispatch:
+  # push:
+  #   branches:
+  #     - main
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Deploy to workers.dev
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy

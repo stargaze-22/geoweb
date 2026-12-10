@@ -1,0 +1,6 @@
+{
+  "name": "Geometry Dash WASM",
+  "description": "Geometry Dash WASM configured for Cloudflare Workers (workers.dev) deployment.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

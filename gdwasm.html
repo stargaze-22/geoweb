@@ -4,25 +4,53 @@
   <base href="https://cdn.jsdelivr.net/gh/linkawaken1979-alt/geometry-dash-wasm@main/">
   <script>
 window.__gdProxyBase = 'https://api.sngdu.com/';
+window.__gdProxyBuildLegacy = function(target, base) {
+    try {
+        var url = new URL(target);
+        var key = /^(www\.)?boomlings\.com$/i.test(url.hostname) ? 'b' :
+            (/^(www\.)?robtopgames\.org$/i.test(url.hostname) ? 'r' :
+            (/^audio\.ngfiles\.com$/i.test(url.hostname) ? 'n' :
+            (/^geometrydashfiles\.b-cdn\.net$/i.test(url.hostname) ? 'c' : null)));
+        if (key === null) return null;
+        return (base || window.__gdProxyBase) + '?' + key + '=' +
+            encodeURIComponent(url.pathname.replace(/^\//, '') + url.search);
+    } catch (e) { return null; }
+};
+window.__gdIsProxyAllowed = function(target) {
+    try {
+        var url = new URL(target);
+        var host = url.hostname.toLowerCase();
+        return /^(www\.)?(boomlings\.com|robtopgames\.org|newgrounds\.com)$/.test(host) ||
+            host === 'ngfiles.com' ||
+            /\.ngfiles\.com$/.test(host) ||
+            host === 'geometrydashcontent.b-cdn.net' ||
+            host === 'geometrydashfiles.b-cdn.net';
+    } catch (e) { return false; }
+};
 window.__gdProxyBuild = function(target) {
-    var url = new URL(target);
-    var key = /^(www\.)?boomlings\.com$/i.test(url.hostname) ? 'b' :
-        (/^(www\.)?robtopgames\.org$/i.test(url.hostname) ? 'r' :
-        (/^audio\.ngfiles\.com$/i.test(url.hostname) ? 'n' :
-        (/^geometrydashfiles\.b-cdn\.net$/i.test(url.hostname) ? 'c' : null)));
-    if (key === null) return null;
-    return window.__gdProxyBase + '?' + key + '=' +
-        encodeURIComponent(url.pathname.replace(/^\//, '') + url.search);
+    if (!window.__gdIsProxyAllowed(target)) return null;
+    if (/^https?:$/i.test(location.protocol) && location.origin && location.origin !== 'null') {
+        return location.origin + '/__proxy?url=' + encodeURIComponent(target);
+    }
+    return window.__gdProxyBuildLegacy(target, 'https://api.sngdu.com/');
 };
 window.__gdProxyTarget = function(input) {
     if (typeof input !== 'string') return null;
     var marker = '/__proxy?url=';
     var index = input.indexOf(marker);
     if (index >= 0) {
-        if (index > 0 && new URL(input.slice(0, index)).origin !== location.origin)
-            return null;
-        try { return decodeURIComponent(input.slice(index + marker.length)); }
-        catch (e) { return input.slice(index + marker.length); }
+        if (index > 0) {
+            try {
+                var prefixOrigin = new URL(input.slice(0, index)).origin;
+                if (prefixOrigin !== location.origin && !/jsdelivr\.net$/i.test(new URL(input.slice(0, index)).hostname))
+                    return null;
+            } catch (e) { return null; }
+        }
+        var raw = input.slice(index + marker.length);
+        var amp = raw.indexOf('&');
+        if (amp >= 0) raw = raw.slice(0, amp);
+        try { return decodeURIComponent(raw); }
+        catch (e) { return raw; }
     }
     try {
         var url = new URL(input, document.baseURI);
@@ -35,15 +63,27 @@ window.__gdProxyTarget = function(input) {
 (function() {
     function route(input) {
         var target = window.__gdProxyTarget(input);
-        return target === null ? input : window.__gdProxyBuild(target) || input;
+        if (target === null) return input;
+        return window.__gdProxyBuild(target) || input;
     }
-    function fallback(input) {
+    function fallbacks(routedUrl) {
+        var out = [];
         try {
-            var url = new URL(input, document.baseURI);
-            if (url.hostname !== 'api.sngdu.com') return null;
-            url.hostname = 'api.ixl.college';
-            return url.href;
-        } catch (e) { return null; }
+            var u = new URL(routedUrl, location.href);
+            if (u.pathname === '/__proxy') {
+                var target = u.searchParams.get('url');
+                if (target) {
+                    var sng = window.__gdProxyBuildLegacy(target, 'https://api.sngdu.com/');
+                    var ixl = window.__gdProxyBuildLegacy(target, 'https://api.ixl.college/');
+                    if (sng) out.push(sng);
+                    if (ixl) out.push(ixl);
+                }
+            } else if (u.hostname === 'api.sngdu.com') {
+                u.hostname = 'api.ixl.college';
+                out.push(u.href);
+            }
+        } catch (e) {}
+        return out;
     }
     var CDN_PRIMARY = 'https://cdn.jsdelivr.net/gh/linkawaken1979-alt/geometry-dash-wasm@main/';
     var CDN_MIRRORS = [
@@ -56,7 +96,7 @@ window.__gdProxyTarget = function(input) {
         try {
             var raw = typeof input === 'string' ? input :
                 (input instanceof URL ? input.href : input && input.url);
-            if (!raw) return null;
+            if (!raw || raw.indexOf('/__proxy') >= 0) return null;
             var abs = new URL(raw, document.baseURI).href;
             if (abs.indexOf(CDN_PRIMARY) !== 0) return null;
             var rel = abs.slice(CDN_PRIMARY.length);
@@ -93,24 +133,31 @@ window.__gdProxyTarget = function(input) {
         }
         var original = typeof input === 'string' ? input :
             (input instanceof URL ? input.href : input && input.url);
-        var url = route(original);
-        var backup = fallback(url);
-        if (!backup) return nativeFetch(input, init);
-        var request = input instanceof Request ? new Request(url, input) : new Request(url);
-        request = new Request(request, init);
-        var retry = new Request(backup, request.clone());
-        function retryFetch(error) {
-            if (request.signal.aborted || error && error.name === 'AbortError')
-                throw error || new DOMException('Aborted', 'AbortError');
-            return nativeFetch(retry);
-        }
-        return nativeFetch(request).then(function(response) {
-            if (response.status >= 500) {
-                if (response.body) response.body.cancel().catch(function() {});
-                return retryFetch();
+        var url = original ? route(original) : input;
+        var backups = typeof url === 'string' ? fallbacks(url) : [];
+        if (url === original && !backups.length) return nativeFetch(input, init);
+
+        var urls = [url].concat(backups);
+        var tryProxy = function(idx) {
+            var currentUrl = urls[idx];
+            var reqInit = init ? Object.assign({}, init) : {};
+            if (input instanceof Request && currentUrl !== original) {
+                reqInit.method = reqInit.method || input.method;
+                reqInit.headers = reqInit.headers || input.headers;
             }
-            return response;
-        }, retryFetch);
+            return nativeFetch(currentUrl, reqInit).then(function(response) {
+                var shouldRetry = (response.status >= 500 || response.status === 404 || response.status === 403) && idx < urls.length - 1;
+                if (!shouldRetry) return response;
+                if (response.body) response.body.cancel().catch(function() {});
+                return tryProxy(idx + 1);
+            }, function(error) {
+                if ((reqInit.signal && reqInit.signal.aborted) || (error && error.name === 'AbortError') || idx >= urls.length - 1) {
+                    throw error;
+                }
+                return tryProxy(idx + 1);
+            });
+        };
+        return tryProxy(0);
     };
     var proto = XMLHttpRequest.prototype;
     var nativeOpen = proto.open;
@@ -119,14 +166,15 @@ window.__gdProxyTarget = function(input) {
     proto.open = function(method, url) {
         var args = Array.prototype.slice.call(arguments);
         args[1] = route(String(url));
-        this.__gdRetry = {args: args, backup: fallback(args[1]), headers: [], retried: false};
+        var list = fallbacks(args[1]);
+        this.__gdRetry = {args: args, backup: list[0] || null, backups: list, backupIdx: 0, headers: [], retried: false};
         if (!this.__gdRetryListeners) {
             this.__gdRetryListeners = true;
             var xhr = this;
             function failed(event) {
                 var state = xhr.__gdRetry;
-                if (!state || !state.backup || state.retried) return;
-                if (event.type === 'readystatechange' && (xhr.readyState !== 4 || xhr.status < 500)) return;
+                if (!state || !state.backups || state.backupIdx >= state.backups.length) return;
+                if (event.type === 'readystatechange' && (xhr.readyState !== 4 || (xhr.status < 500 && xhr.status !== 404))) return;
                 event.stopImmediatePropagation();
                 retry(xhr, state);
             }
@@ -137,12 +185,14 @@ window.__gdProxyTarget = function(input) {
         return nativeOpen.apply(this, args);
     };
     function retry(xhr, state) {
-        state.retried = true;
+        var nextUrl = state.backups[state.backupIdx++];
+        if (!nextUrl) return;
+        state.retried = state.backupIdx >= state.backups.length;
         var type = xhr.responseType;
         var credentials = xhr.withCredentials;
         var timeout = xhr.timeout;
         var args = state.args.slice();
-        args[1] = state.backup;
+        args[1] = nextUrl;
         nativeOpen.apply(xhr, args);
         xhr.responseType = type;
         xhr.withCredentials = credentials;
@@ -160,12 +210,13 @@ window.__gdProxyTarget = function(input) {
         if (state) state.body = body;
         try { return nativeSend.apply(this, arguments); }
         catch (e) {
-            if (state && state.backup && !state.retried && e.name === 'NetworkError')
+            if (state && state.backups && state.backupIdx < state.backups.length && e.name === 'NetworkError')
                 return retry(this, state);
             throw e;
         }
     };
 })();
+
 
   </script>
   <script src="gd_assets.js"></script>

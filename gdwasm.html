@@ -3,6 +3,149 @@
 <head>
   <base href="https://cdn.jsdelivr.net/gh/linkawaken1979-alt/geometry-dash-wasm@main/">
   <script>
+(function() {
+    var SETTINGS_KEY = 'gd_web_settings_v2';
+    var LEGACY_SETTINGS_KEY = 'gd_web_settings_v1';
+    var DEFAULT_SETTINGS = {
+        resScale: 1,
+        frameMode: 'vsync',
+        webglFast: true,
+        noAA: true,
+        noAlpha: true,
+        preserveBuffer: true,
+        desync: false,
+        pixelatedScale: false,
+        renderCache: true,
+        bgCpuSaver: true,
+        muteAudio: false,
+        muteOnHidden: true,
+        autosaveSec: 30,
+        proxyMode: 'stealth',
+        autoFailsafe: true,
+        blockHtmlFilter: true,
+        maxSongMb: 0,
+        customProxyBase: '',
+        panicMode: 'esc_double',
+        panicCustomKey: 'Backquote',
+        panicWindowMs: 450,
+        panicAction: 'redirect',
+        panicUrl: 'https://classroom.google.com',
+        cloakEnabled: false,
+        cloakPreset: 'classroom',
+        cloakTitle: 'Classes',
+        cloakIcon: ''
+    };
+    function loadSettings() {
+        try {
+            var raw = localStorage.getItem(SETTINGS_KEY);
+            if (raw) {
+                return Object.assign({}, DEFAULT_SETTINGS, JSON.parse(raw));
+            }
+            var legacyRaw = localStorage.getItem(LEGACY_SETTINGS_KEY);
+            if (legacyRaw) {
+                var migrated = Object.assign({}, DEFAULT_SETTINGS, JSON.parse(legacyRaw), {
+                    desync: false,
+                    preserveBuffer: true,
+                    autosaveSec: 30
+                });
+                try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(migrated)); } catch (e2) {}
+                return migrated;
+            }
+            return Object.assign({}, DEFAULT_SETTINGS);
+        } catch (e) {
+            return Object.assign({}, DEFAULT_SETTINGS);
+        }
+    }
+    function saveSettings(next) {
+        window.__gdSettings = next;
+        try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(next)); } catch (e) {}
+    }
+    window.__gdDefaultSettings = DEFAULT_SETTINGS;
+    window.__gdLoadSettings = loadSettings;
+    window.__gdSaveSettings = saveSettings;
+    var cfg = loadSettings();
+    window.__gdSettings = cfg;
+
+    // Early WebGL2 optimization hook before gd_web.js creates the GL context
+    if (typeof HTMLCanvasElement !== 'undefined') {
+        var origGetContext = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function(type, attrs) {
+            if ((type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl') && this && this.id === 'canvas') {
+                var c = window.__gdSettings || cfg;
+                var merged = Object.assign({}, attrs || {});
+                if (c.webglFast) {
+                    if (c.noAA) merged.antialias = false;
+                    if (c.noAlpha) merged.alpha = false;
+                    merged.powerPreference = 'high-performance';
+                }
+                // Preserve drawing buffer prevents black-frame flashing when Asyncify pauses mid-frame;
+                // desynchronized stays OFF by default because bypassing VSync swap causes compositor flicker.
+                merged.preserveDrawingBuffer = c.preserveBuffer !== false;
+                merged.desynchronized = !!c.desync;
+                return origGetContext.call(this, type, merged);
+            }
+            return origGetContext.apply(this, arguments);
+        };
+    }
+
+    // Zero-overhead FPS meter + watch-safe FPS Limiter
+    var nativeRaf = window.requestAnimationFrame.bind(window);
+    var nativeCancelRaf = window.cancelAnimationFrame.bind(window);
+    window.__gdFpsMetrics = { fps: 0, frames: 0, lastAt: performance.now() };
+    function countFrame(ts) {
+        var m = window.__gdFpsMetrics;
+        m.frames++;
+        var dt = ts - m.lastAt;
+        if (dt >= 500) {
+            m.fps = Math.round((m.frames * 1000) / dt);
+            m.frames = 0;
+            m.lastAt = ts;
+        }
+    }
+    function passiveFpsTick(ts) {
+        if (!document.hidden) countFrame(ts);
+        nativeRaf(passiveFpsTick);
+    }
+    nativeRaf(passiveFpsTick);
+
+    var rafLastYield = 0;
+    window.requestAnimationFrame = function(cb) {
+        var c = window.__gdSettings || cfg;
+        if (!c || (c.frameMode !== 'cap30' && c.frameMode !== 'cap45' && c.frameMode !== 'cap60')) {
+            return nativeRaf(cb);
+        }
+        // Let gd_web.js's internal refresh-rate monitor run uncapped so it doesn't corrupt cap timing
+        if (cb && (cb.name === 'watch' || String(cb).indexOf('gdRafInterval') >= 0)) {
+            return nativeRaf(cb);
+        }
+        var targetFps = c.frameMode === 'cap30' ? 30 : (c.frameMode === 'cap45' ? 45 : 60);
+        var minDelta = 1000 / targetFps;
+        return nativeRaf(function step(ts) {
+            if (ts - rafLastYield < minDelta - 3.0) {
+                nativeRaf(step);
+                return;
+            }
+            rafLastYield = ts;
+            cb(ts);
+        });
+    };
+    window.cancelAnimationFrame = nativeCancelRaf;
+
+    // Encode target URL using XOR-0x5A + Base64URL so school Chromebook filters see zero blocked keywords
+    window.__gdStealthEncode = function(target) {
+        try {
+            var bytes = new TextEncoder().encode(target);
+            var bin = '';
+            for (var i = 0; i < bytes.length; i++) {
+                bin += String.fromCharCode(bytes[i] ^ 0x5A);
+            }
+            return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+        } catch (e) {
+            return '';
+        }
+    };
+})();
+
 window.__gdProxyBase = 'https://api.sngdu.com/';
 window.__gdProxyBuildLegacy = function(target, base) {
     try {
@@ -20,17 +163,34 @@ window.__gdIsProxyAllowed = function(target) {
     try {
         var url = new URL(target);
         var host = url.hostname.toLowerCase();
-        return /^(www\.)?(boomlings\.com|robtopgames\.org|newgrounds\.com)$/.test(host) ||
+        return /^(www\.)?(boomlings\.com|robtopgames\.org|newgrounds\.com|gdbrowser\.com)$/.test(host) ||
             host === 'ngfiles.com' ||
             /\.ngfiles\.com$/.test(host) ||
             host === 'geometrydashcontent.b-cdn.net' ||
-            host === 'geometrydashfiles.b-cdn.net';
+            host === 'geometrydashfiles.b-cdn.net' ||
+            (/\.b-cdn\.net$/.test(host) && host.indexOf('geometrydash') >= 0);
     } catch (e) { return false; }
 };
-window.__gdProxyBuild = function(target) {
+window.__gdProxyBuild = function(target, overrideMode) {
     if (!window.__gdIsProxyAllowed(target)) return null;
-    if (/^https?:$/i.test(location.protocol) && location.origin && location.origin !== 'null') {
-        return location.origin + '/__proxy?url=' + encodeURIComponent(target);
+    var cfg = window.__gdSettings || {};
+    var mode = overrideMode || cfg.proxyMode || 'stealth';
+    var customBase = (cfg.customProxyBase || '').trim().replace(/\/+$/, '');
+    var originBase = customBase && /^https?:\/\//i.test(customBase)
+        ? customBase
+        : (/^https?:$/i.test(location.protocol) && location.origin && location.origin !== 'null' ? location.origin : '');
+    var maxQ = cfg.maxSongMb > 0 ? ('?maxMb=' + encodeURIComponent(cfg.maxSongMb)) : '';
+
+    if (mode === 'relay') {
+        return window.__gdProxyBuildLegacy(target, 'https://api.sngdu.com/') ||
+            (originBase ? originBase + '/assets/chunk/' + window.__gdStealthEncode(target) + maxQ : null);
+    }
+    if (mode === 'standard' && originBase) {
+        return originBase + '/__proxy?url=' + encodeURIComponent(target) + (cfg.maxSongMb > 0 ? '&maxMb=' + cfg.maxSongMb : '');
+    }
+    if (originBase && window.__gdStealthEncode) {
+        var token = window.__gdStealthEncode(target);
+        if (token) return originBase + '/assets/chunk/' + token + maxQ;
     }
     return window.__gdProxyBuildLegacy(target, 'https://api.sngdu.com/');
 };
@@ -41,8 +201,8 @@ window.__gdProxyTarget = function(input) {
     if (index >= 0) {
         if (index > 0) {
             try {
-                var prefixOrigin = new URL(input.slice(0, index)).origin;
-                if (prefixOrigin !== location.origin && !/jsdelivr\.net$/i.test(new URL(input.slice(0, index)).hostname))
+                var u0 = new URL(input.slice(0, index));
+                if (u0.origin !== location.origin && !/jsdelivr\.net$/i.test(u0.hostname))
                     return null;
             } catch (e) { return null; }
         }
@@ -66,21 +226,52 @@ window.__gdProxyTarget = function(input) {
         if (target === null) return input;
         return window.__gdProxyBuild(target) || input;
     }
-    function fallbacks(routedUrl) {
+    function extractIdFromTarget(target) {
+        var m = String(target || '').match(/(?:\/|audio\/(?:listen|download)\/)(\d+)(?:_[^/]*)?(?:\.mp3)?(?:\?|$)/i);
+        return m ? m[1] : null;
+    }
+    function fallbacks(routedUrl, originalTarget) {
         var out = [];
+        var seen = Object.create(null);
+        seen[routedUrl] = 1;
+        function add(u) {
+            if (u && !seen[u]) {
+                seen[u] = 1;
+                out.push(u);
+            }
+        }
+        var cfg = window.__gdSettings || {};
+        if (cfg.autoFailsafe === false) return out;
         try {
-            var u = new URL(routedUrl, location.href);
-            if (u.pathname === '/__proxy') {
-                var target = u.searchParams.get('url');
-                if (target) {
-                    var sng = window.__gdProxyBuildLegacy(target, 'https://api.sngdu.com/');
-                    var ixl = window.__gdProxyBuildLegacy(target, 'https://api.ixl.college/');
-                    if (sng) out.push(sng);
-                    if (ixl) out.push(ixl);
+            var target = originalTarget;
+            if (!target) {
+                var parsed = new URL(routedUrl, location.href);
+                if (parsed.pathname === '/__proxy') target = parsed.searchParams.get('url');
+            }
+            var originBase = (/^https?:$/i.test(location.protocol) && location.origin && location.origin !== 'null') ? location.origin : '';
+            if (target) {
+                if (originBase) {
+                    add(originBase + '/__proxy?url=' + encodeURIComponent(target));
+                    if (window.__gdStealthEncode) {
+                        add(originBase + '/assets/chunk/' + window.__gdStealthEncode(target));
+                    }
                 }
-            } else if (u.hostname === 'api.sngdu.com') {
-                u.hostname = 'api.ixl.college';
-                out.push(u.href);
+                var songId = extractIdFromTarget(target);
+                if (songId && !/boomlings\.com|robtopgames\.org/i.test(target)) {
+                    var bcdnUrl = 'https://geometrydashcontent.b-cdn.net/songs/' + encodeURIComponent(songId) + '.mp3';
+                    if (originBase && window.__gdStealthEncode) {
+                        add(originBase + '/assets/chunk/' + window.__gdStealthEncode(bcdnUrl));
+                    }
+                    add(bcdnUrl);
+                }
+                add(window.__gdProxyBuildLegacy(target, 'https://api.sngdu.com/'));
+                add(window.__gdProxyBuildLegacy(target, 'https://api.ixl.college/'));
+            } else {
+                var u = new URL(routedUrl, location.href);
+                if (u.hostname === 'api.sngdu.com') {
+                    u.hostname = 'api.ixl.college';
+                    add(u.href);
+                }
             }
         } catch (e) {}
         return out;
@@ -96,7 +287,7 @@ window.__gdProxyTarget = function(input) {
         try {
             var raw = typeof input === 'string' ? input :
                 (input instanceof URL ? input.href : input && input.url);
-            if (!raw || raw.indexOf('/__proxy') >= 0) return null;
+            if (!raw || raw.indexOf('/__proxy') >= 0 || raw.indexOf('/assets/chunk/') >= 0) return null;
             var abs = new URL(raw, document.baseURI).href;
             if (abs.indexOf(CDN_PRIMARY) !== 0) return null;
             var rel = abs.slice(CDN_PRIMARY.length);
@@ -106,6 +297,12 @@ window.__gdProxyTarget = function(input) {
             }
             return list;
         } catch (e) { return null; }
+    }
+    function isHtmlFilterBlock(response, targetUrl) {
+        var cfg = window.__gdSettings || {};
+        if (cfg.blockHtmlFilter === false) return false;
+        var ct = (response.headers && response.headers.get('content-type')) || '';
+        return /text\/html|application\/xhtml/i.test(ct) && !/\.html?(\?|$)/i.test(String(targetUrl || ''));
     }
     var nativeFetch = window.fetch.bind(window);
     window.fetch = function(input, init) {
@@ -133,8 +330,9 @@ window.__gdProxyTarget = function(input) {
         }
         var original = typeof input === 'string' ? input :
             (input instanceof URL ? input.href : input && input.url);
+        var rawTarget = original ? window.__gdProxyTarget(original) : null;
         var url = original ? route(original) : input;
-        var backups = typeof url === 'string' ? fallbacks(url) : [];
+        var backups = typeof url === 'string' ? fallbacks(url, rawTarget) : [];
         if (url === original && !backups.length) return nativeFetch(input, init);
 
         var urls = [url].concat(backups);
@@ -146,7 +344,8 @@ window.__gdProxyTarget = function(input) {
                 reqInit.headers = reqInit.headers || input.headers;
             }
             return nativeFetch(currentUrl, reqInit).then(function(response) {
-                var shouldRetry = (response.status >= 500 || response.status === 404 || response.status === 403) && idx < urls.length - 1;
+                var blockedHtml = isHtmlFilterBlock(response, rawTarget || currentUrl);
+                var shouldRetry = (blockedHtml || response.status >= 500 || response.status === 404 || response.status === 403) && idx < urls.length - 1;
                 if (!shouldRetry) return response;
                 if (response.body) response.body.cancel().catch(function() {});
                 return tryProxy(idx + 1);
@@ -165,8 +364,9 @@ window.__gdProxyTarget = function(input) {
     var nativeHeader = proto.setRequestHeader;
     proto.open = function(method, url) {
         var args = Array.prototype.slice.call(arguments);
+        var rawTarget = window.__gdProxyTarget(String(url));
         args[1] = route(String(url));
-        var list = fallbacks(args[1]);
+        var list = fallbacks(args[1], rawTarget);
         this.__gdRetry = {args: args, backup: list[0] || null, backups: list, backupIdx: 0, headers: [], retried: false};
         if (!this.__gdRetryListeners) {
             this.__gdRetryListeners = true;
@@ -174,7 +374,7 @@ window.__gdProxyTarget = function(input) {
             function failed(event) {
                 var state = xhr.__gdRetry;
                 if (!state || !state.backups || state.backupIdx >= state.backups.length) return;
-                if (event.type === 'readystatechange' && (xhr.readyState !== 4 || (xhr.status < 500 && xhr.status !== 404))) return;
+                if (event.type === 'readystatechange' && (xhr.readyState !== 4 || (xhr.status < 500 && xhr.status !== 404 && xhr.status !== 403))) return;
                 event.stopImmediatePropagation();
                 retry(xhr, state);
             }
@@ -288,7 +488,7 @@ window.__gdProxyTarget = function(input) {
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#000000">
-  <link rel="icon" href="ref/logo.png">
+  <link id="gd-favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%230038d8'/%3E%3Cstop offset='55%25' stop-color='%230074f0'/%3E%3Cstop offset='100%25' stop-color='%2300b4ff'/%3E%3C/linearGradient%3E%3ClinearGradient id='cube' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%2390ff00'/%3E%3Cstop offset='100%25' stop-color='%233cd800'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='6' y='6' width='244' height='244' rx='46' fill='url(%23bg)' stroke='%2300164a' stroke-width='10'/%3E%3Crect x='44' y='44' width='168' height='168' rx='6' fill='url(%23cube)' stroke='%23000' stroke-width='14'/%3E%3Crect x='74' y='76' width='38' height='38' fill='%2300ffff' stroke='%23000' stroke-width='11'/%3E%3Crect x='144' y='76' width='38' height='38' fill='%2300ffff' stroke='%23000' stroke-width='11'/%3E%3Crect x='72' y='142' width='112' height='34' fill='%2300ffff' stroke='%23000' stroke-width='11'/%3E%3C/svg%3E">
   <title>Geometry Dash WASM</title>
   <style>
     html, body {
@@ -309,6 +509,15 @@ window.__gdProxyTarget = function(input) {
       outline: none;
       user-select: none;
       touch-action: none;
+      will-change: transform;
+      transform: translateZ(0);
+      backface-visibility: hidden;
+      contain: layout paint size;
+    }
+
+    #canvas.pixelated {
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
     }
 
     #loading-text {
@@ -353,12 +562,575 @@ window.__gdProxyTarget = function(input) {
     #errOverlay.on {
       display: block;
     }
+
+    #gd-panic-screen {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483647;
+      background: #ffffff;
+      color: #1f2937;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      font: 15px/1.5 system-ui, -apple-system, sans-serif;
+    }
+    #gd-panic-screen.on { display: flex; }
+
+    #gd-settings-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 2000000;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      background: rgba(4, 8, 18, 0.84);
+      font: 13px/1.45 system-ui, -apple-system, sans-serif;
+      color: #e5e7eb;
+    }
+    #gd-settings-overlay.open { display: flex; }
+    #gd-settings-overlay * { box-sizing: border-box; }
+
+    .gds-modal {
+      width: min(760px, 100%);
+      max-height: min(88vh, 690px);
+      display: flex;
+      flex-direction: column;
+      background: #0d1324;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 12px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.75);
+      overflow: hidden;
+    }
+
+    .gds-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      background: linear-gradient(90deg, rgba(16, 26, 52, 0.95), rgba(13, 19, 36, 0.95));
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .gds-title-wrap { display: flex; align-items: center; gap: 10px; }
+    .gds-badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(132, 204, 22, 0.16);
+      border: 1px solid rgba(132, 204, 22, 0.45);
+      color: #bef264;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+    }
+    .gds-title { font-size: 16px; font-weight: 700; color: #f8fafc; margin: 0; }
+    .gds-hint { font-size: 11px; color: #94a3b8; }
+
+    .gds-close {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #f8fafc;
+      border-radius: 7px;
+      padding: 5px 11px;
+      font: 600 12px system-ui, -apple-system, sans-serif;
+      cursor: pointer;
+    }
+    .gds-close:hover { background: rgba(255, 255, 255, 0.16); }
+
+    .gds-stats {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      padding: 10px 18px;
+      background: rgba(7, 11, 22, 0.75);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .gds-stat {
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 7px;
+      padding: 6px 10px;
+    }
+    .gds-stat-k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: #94a3b8; }
+    .gds-stat-v { font-size: 13px; font-weight: 700; color: #38bdf8; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .gds-tabs {
+      display: flex;
+      gap: 6px;
+      padding: 10px 18px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      background: rgba(13, 19, 36, 0.9);
+      overflow-x: auto;
+    }
+    .gds-tab {
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      color: #94a3b8;
+      padding: 8px 12px 10px;
+      font: 600 13px system-ui, -apple-system, sans-serif;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .gds-tab:hover { color: #e2e8f0; }
+    .gds-tab.active {
+      color: #38bdf8;
+      border-bottom-color: #38bdf8;
+    }
+
+    .gds-body {
+      padding: 16px 18px 18px;
+      overflow-y: auto;
+      flex: 1;
+    }
+    .gds-pane { display: none; }
+    .gds-pane.active { display: block; }
+
+    .gds-section {
+      margin-bottom: 14px;
+      padding: 12px 14px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 9px;
+    }
+    .gds-section-title {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #7dd3fc;
+      margin-bottom: 10px;
+    }
+
+    .gds-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 7px 0;
+      border-top: 1px solid rgba(255, 255, 255, 0.05);
+    }
+    .gds-row:first-of-type { border-top: none; padding-top: 0; }
+    .gds-row:last-of-type { padding-bottom: 0; }
+    .gds-row-info { flex: 1; min-width: 0; }
+    .gds-label { font-weight: 600; color: #f1f5f9; font-size: 13px; }
+    .gds-sub { font-size: 11px; color: #94a3b8; margin-top: 1px; }
+
+    .gds-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .gds-btn {
+      padding: 6px 11px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.07);
+      color: #f1f5f9;
+      font: 600 12px system-ui, -apple-system, sans-serif;
+      cursor: pointer;
+    }
+    .gds-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.14); }
+    .gds-btn.primary {
+      background: #0ea5e9;
+      border-color: #0ea5e9;
+      color: #082f49;
+    }
+    .gds-btn.primary:hover:not(:disabled) { background: #38bdf8; }
+    .gds-btn.lime {
+      background: #84cc16;
+      border-color: #84cc16;
+      color: #1a2e05;
+    }
+    .gds-btn.danger {
+      background: rgba(239, 68, 68, 0.18);
+      border-color: rgba(239, 68, 68, 0.5);
+      color: #fca5a5;
+    }
+    .gds-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .gds-input, .gds-select {
+      background: rgba(4, 7, 15, 0.85);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      border-radius: 6px;
+      color: #f8fafc;
+      padding: 6px 9px;
+      font: 12px system-ui, -apple-system, sans-serif;
+    }
+    .gds-input { width: 100%; }
+    .gds-select { min-width: 170px; }
+    .gds-input:focus, .gds-select:focus { outline: none; border-color: #38bdf8; }
+
+    .gds-switch {
+      width: 18px;
+      height: 18px;
+      accent-color: #38bdf8;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .gds-inline-form { display: flex; gap: 8px; margin-top: 6px; }
+    .gds-note {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      font-size: 12px;
+      color: #bae6fd;
+    }
+    .gds-note.err {
+      background: rgba(239, 68, 68, 0.12);
+      border-color: rgba(239, 68, 68, 0.35);
+      color: #fecaca;
+    }
+    .gds-note.hide { display: none; }
+
+    @media (max-width: 600px) {
+      .gds-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .gds-row { flex-direction: column; align-items: flex-start; }
+    }
   </style>
 </head>
 <body>
   <canvas id="canvas" width="1920" height="1080" tabindex="0"></canvas>
   <div id="loading-text" role="status" style="color: white; font-size: 48px; font-family: cursive; text-align: center; margin-top: 20px;"> LOADING... </div>
   <div id="errOverlay" role="alert"></div>
+  <div id="gd-panic-screen" aria-hidden="true"></div>
+  <div id="gd-settings-overlay" role="dialog" aria-modal="true" aria-label="Web Settings">
+    <div class="gds-modal">
+      <div class="gds-header">
+        <div class="gds-title-wrap">
+          <h2 class="gds-title">Web Settings</h2>
+          <span class="gds-badge">Press O</span>
+          <span class="gds-hint">Esc resumes game &bull; Esc+Esc triggers Panic</span>
+        </div>
+        <button id="gds-close-btn" class="gds-close" type="button">Resume (Esc)</button>
+      </div>
+      <div class="gds-stats">
+        <div class="gds-stat"><div class="gds-stat-k">Live FPS</div><div id="gds-stat-fps" class="gds-stat-v">--</div></div>
+        <div class="gds-stat"><div class="gds-stat-k">Resolution</div><div id="gds-stat-res" class="gds-stat-v">1920x1080</div></div>
+        <div class="gds-stat"><div class="gds-stat-k">Proxy Route</div><div id="gds-stat-proxy" class="gds-stat-v">Stealth</div></div>
+        <div class="gds-stat"><div class="gds-stat-k">Render Cache</div><div id="gds-stat-cache" class="gds-stat-v">--</div></div>
+      </div>
+      <div class="gds-tabs" role="tablist">
+        <button class="gds-tab active" data-tab="opt" type="button">Optimization</button>
+        <button class="gds-tab" data-tab="ng" type="button">Newgrounds &amp; Proxy</button>
+        <button class="gds-tab" data-tab="panic" type="button">Panic Key</button>
+        <button class="gds-tab" data-tab="cloak" type="button">Tab Cloak</button>
+      </div>
+      <div class="gds-body">
+        <div class="gds-pane active" data-pane="opt">
+          <div class="gds-section">
+            <div class="gds-section-title">Quick Performance Presets</div>
+            <div class="gds-chips">
+              <button id="gds-preset-balanced" class="gds-btn" type="button">Balanced</button>
+              <button id="gds-preset-chromebook" class="gds-btn primary" type="button">School Chromebook Boost</button>
+              <button id="gds-preset-potato" class="gds-btn lime" type="button">Potato (Ultra Low Lag)</button>
+              <button id="gds-preset-max" class="gds-btn" type="button">Max Quality</button>
+            </div>
+            <div id="gds-reload-banner" class="gds-note hide">
+              <span>Resolution or WebGL boot flags changed. Save progress and reload to apply cleanly.</span>
+              <div style="margin-top:6px;"><button id="gds-save-reload" class="gds-btn primary" type="button">Save &amp; Reload Now</button></div>
+            </div>
+          </div>
+
+          <div class="gds-section">
+            <div class="gds-section-title">Graphics &amp; Frame Pacing</div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Render Resolution Scale</div>
+                <div class="gds-sub">Lower resolution slashes Chromebook GPU lag (720p = 56% fewer pixels, 540p = 75% fewer).</div>
+              </div>
+              <select id="gds-res-scale" class="gds-select">
+                <option value="1">100% Native (1920x1080)</option>
+                <option value="0.75">75% High Speed (1440x810)</option>
+                <option value="0.6667">67% HD Fast (1280x720)</option>
+                <option value="0.5">50% Chromebook Turbo (960x540)</option>
+                <option value="0.375">38% Potato (720x405)</option>
+              </select>
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Frame Pacing Mode</div>
+                <div class="gds-sub">FastFrame bypasses VSync waits for lower input delay; caps prevent thermal throttling.</div>
+              </div>
+              <select id="gds-frame-mode" class="gds-select">
+                <option value="vsync">Native VSync (Default)</option>
+                <option value="fast">FastFrame Uncapped (Low Latency)</option>
+                <option value="cap60">Cap 60 FPS</option>
+                <option value="cap45">Cap 45 FPS (Thermal Saver)</option>
+                <option value="cap30">Cap 30 FPS (Battery Saver)</option>
+              </select>
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Crisp / Pixelated GPU Upscale</div>
+                <div class="gds-sub">Disables bilinear blur filter when running under 100% scale. Applies live.</div>
+              </div>
+              <input id="gds-pixelated" class="gds-switch" type="checkbox">
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Anti-Flicker Buffer Preserve (Recommended)</div>
+                <div class="gds-sub">Keeps the previous frame intact during WASM Asyncify yields to eliminate black flashes &amp; flicker.</div>
+              </div>
+              <input id="gds-preserve-buffer" class="gds-switch" type="checkbox">
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">WebGL Fast Context (Disable MSAA &amp; Alpha)</div>
+                <div class="gds-sub">Removes MSAA &amp; canvas transparency blending overhead on integrated GPUs.</div>
+              </div>
+              <input id="gds-webgl-fast" class="gds-switch" type="checkbox">
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Experimental Desync (Low Latency, May Flicker)</div>
+                <div class="gds-sub">Bypasses browser VSync compositor; leave OFF unless testing raw latency on high-Hz displays.</div>
+              </div>
+              <input id="gds-desync" class="gds-switch" type="checkbox">
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Render Matrix Caching</div>
+                <div class="gds-sub">Skips redundant shader matrix uploads every frame.</div>
+              </div>
+              <input id="gds-render-cache" class="gds-switch" type="checkbox">
+            </div>
+          </div>
+
+          <div class="gds-section">
+            <div class="gds-section-title">CPU, Audio &amp; Memory</div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Background CPU &amp; Timer Saver</div>
+                <div class="gds-sub">Stops post-boot debug overhead and slows idle polling.</div>
+              </div>
+              <input id="gds-bg-saver" class="gds-switch" type="checkbox">
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Autosave Frequency</div>
+                <div class="gds-sub">Longer idle-deferred intervals prevent mid-attempt save stutters.</div>
+              </div>
+              <select id="gds-autosave-sec" class="gds-select">
+                <option value="15">Every 15s (Frequent)</option>
+                <option value="30">Every 30s (Recommended Smooth)</option>
+                <option value="60">Every 60s (Max Performance)</option>
+              </select>
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Mute Game Audio</div>
+                <div class="gds-sub">Instant master volume mute without leaving the level.</div>
+              </div>
+              <input id="gds-mute-audio" class="gds-switch" type="checkbox">
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Auto-Mute When Tab Hidden</div>
+                <div class="gds-sub">Silences music immediately when switching tabs or cloaking.</div>
+              </div>
+              <input id="gds-mute-hidden" class="gds-switch" type="checkbox">
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Memory &amp; Progress Tools</div>
+                <div class="gds-sub">Flush cached JS log arrays or force an IndexedDB save.</div>
+              </div>
+              <div class="gds-chips">
+                <button id="gds-trim-ram" class="gds-btn" type="button">Trim RAM</button>
+                <button id="gds-save-now" class="gds-btn primary" type="button">Save Now</button>
+              </div>
+            </div>
+            <div id="gds-opt-msg" class="gds-note hide"></div>
+          </div>
+        </div>
+
+        <div class="gds-pane" data-pane="ng">
+          <div class="gds-section">
+            <div class="gds-section-title">School Chromebook Failsafe Routing</div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Proxy Routing Mode</div>
+                <div class="gds-sub">Stealth mode hides blocked domains (Newgrounds/Boomlings) inside opaque /assets/chunk/ URLs.</div>
+              </div>
+              <select id="gds-proxy-mode" class="gds-select">
+                <option value="stealth">Stealth First-Party (School Safe)</option>
+                <option value="standard">Standard First-Party Proxy</option>
+                <option value="relay">Public Relay (sngdu / ixl)</option>
+              </select>
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Auto-Failsafe Mirror Chain</div>
+                <div class="gds-sub">Automatically cycles Stealth -> Standard -> b-cdn -> sngdu -> ixl -> gdbrowser on any block.</div>
+              </div>
+              <input id="gds-auto-failsafe" class="gds-switch" type="checkbox">
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Reject Filter HTML Block Pages</div>
+                <div class="gds-sub">Detects fake 200 HTML block pages from GoGuardian/Securly and skips to the next mirror.</div>
+              </div>
+              <input id="gds-block-html" class="gds-switch" type="checkbox">
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Max Song Size Filter</div>
+                <div class="gds-sub">Prevents giant custom tracks from eating Chromebook RAM.</div>
+              </div>
+              <select id="gds-max-song-mb" class="gds-select">
+                <option value="0">No Limit (Allow All)</option>
+                <option value="10">Max 10 MB</option>
+                <option value="15">Max 15 MB</option>
+                <option value="25">Max 25 MB</option>
+              </select>
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Custom Backup Proxy Origin (Optional)</div>
+                <div class="gds-sub">Leave empty to use this site's built-in Worker.</div>
+                <div class="gds-inline-form">
+                  <input id="gds-custom-proxy" class="gds-input" type="text" placeholder="https://your-mirror.workers.dev" spellcheck="false">
+                  <button id="gds-save-proxy" class="gds-btn" type="button">Apply</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="gds-section">
+            <div class="gds-section-title">Test &amp; Preload Custom Song (Optional)</div>
+            <div class="gds-sub">Test the failsafe route or preload any Newgrounds Song ID straight into GD's storage (normal in-level downloads also use the failsafe proxy automatically).</div>
+            <div class="gds-inline-form">
+              <input id="gds-ng-id" class="gds-input" type="text" placeholder="Newgrounds Song ID (e.g. 467339 or 584131)" spellcheck="false">
+              <button id="gds-ng-preload" class="gds-btn primary" type="button">Test &amp; Preload</button>
+              <button id="gds-ng-dl" class="gds-btn" type="button">Download MP3</button>
+            </div>
+            <div id="gds-ng-status" class="gds-note hide"></div>
+            <div class="gds-row" style="margin-top:10px;">
+              <div class="gds-row-info">
+                <div class="gds-label">Clear Cached Custom Songs</div>
+                <div class="gds-sub">Removes cached song files if a level cached a corrupted download before.</div>
+              </div>
+              <button id="gds-ng-clear" class="gds-btn danger" type="button">Clear Songs</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="gds-pane" data-pane="panic">
+          <div class="gds-section">
+            <div class="gds-section-title">Panic Key Configuration</div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Panic Key Trigger</div>
+                <div class="gds-sub">Default is Esc+Esc so single Esc still pauses Geometry Dash normally.</div>
+              </div>
+              <div class="gds-chips">
+                <select id="gds-panic-mode" class="gds-select">
+                  <option value="esc_double">Esc + Esc (Double-Tap)</option>
+                  <option value="backtick">Backtick / ~ Key</option>
+                  <option value="shift_esc">Shift + Esc</option>
+                  <option value="custom">Custom Key</option>
+                  <option value="off">Disabled</option>
+                </select>
+                <button id="gds-panic-record" class="gds-btn hide" type="button">Record Key</button>
+              </div>
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Double-Tap Speed Window</div>
+                <div class="gds-sub">Time allowed between the two Esc presses.</div>
+              </div>
+              <select id="gds-panic-window" class="gds-select">
+                <option value="300">Fast (300ms)</option>
+                <option value="450">Normal (450ms)</option>
+                <option value="650">Relaxed (650ms)</option>
+              </select>
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Panic Action</div>
+                <div class="gds-sub">Replace tab redirects immediately and wipes GD from the back button.</div>
+              </div>
+              <select id="gds-panic-action" class="gds-select">
+                <option value="redirect">Redirect to Chosen Tab URL</option>
+                <option value="blank">Instant Blank White Screen</option>
+              </select>
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Destination Tab URL</div>
+                <div class="gds-inline-form">
+                  <input id="gds-panic-url" class="gds-input" type="text" placeholder="https://classroom.google.com" spellcheck="false">
+                  <button id="gds-panic-save" class="gds-btn primary" type="button">Save</button>
+                </div>
+                <div class="gds-chips" style="margin-top:8px;">
+                  <button class="gds-btn gds-panic-preset" data-url="https://classroom.google.com" type="button">Google Classroom</button>
+                  <button class="gds-btn gds-panic-preset" data-url="https://docs.google.com" type="button">Google Docs</button>
+                  <button class="gds-btn gds-panic-preset" data-url="https://drive.google.com" type="button">Google Drive</button>
+                  <button class="gds-btn gds-panic-preset" data-url="https://www.khanacademy.org" type="button">Khan Academy</button>
+                  <button class="gds-btn gds-panic-preset" data-url="https://clever.com" type="button">Clever</button>
+                </div>
+              </div>
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Test Panic Behavior</div>
+                <div class="gds-sub">Triggers your configured panic action immediately.</div>
+              </div>
+              <button id="gds-panic-test" class="gds-btn danger" type="button">Test Panic Now</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="gds-pane" data-pane="cloak">
+          <div class="gds-section">
+            <div class="gds-section-title">Tab Cloak (Title &amp; Favicon)</div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Enable Tab Cloak</div>
+                <div class="gds-sub">Disguises the browser tab title and icon (persists on reload; turn off for the real GD icon).</div>
+              </div>
+              <input id="gds-cloak-enabled" class="gds-switch" type="checkbox">
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Cloak Preset</div>
+                <div class="gds-sub">Uses instant offline SVG icons so school filters cannot block the disguised favicon.</div>
+              </div>
+              <select id="gds-cloak-preset" class="gds-select">
+                <option value="classroom">Google Classroom</option>
+                <option value="docs">Google Docs</option>
+                <option value="drive">Google Drive</option>
+                <option value="canvas">Canvas</option>
+                <option value="khan">Khan Academy</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Custom Tab Title</div>
+                <input id="gds-cloak-title" class="gds-input" type="text" placeholder="Classes" style="margin-top:4px;">
+              </div>
+            </div>
+            <div class="gds-row">
+              <div class="gds-row-info">
+                <div class="gds-label">Custom Favicon URL (Optional)</div>
+                <div class="gds-sub">Leave blank to use the selected preset's built-in icon.</div>
+                <input id="gds-cloak-icon" class="gds-input" type="text" placeholder="https://ssl.gstatic.com/classroom/favicon.png" style="margin-top:4px;" spellcheck="false">
+              </div>
+            </div>
+            <div class="gds-row">
+              <div class="gds-chips">
+                <button id="gds-cloak-apply" class="gds-btn primary" type="button">Apply Tab Cloak</button>
+                <button id="gds-cloak-reset" class="gds-btn" type="button">Restore Real GD Icon</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
   <script>
 
         
@@ -922,7 +1694,8 @@ window.__gdProxyTarget = function(input) {
             setProgress(100);
         };
 
-        function scheduleSave() {
+        var gdSaveTimer = null;
+        function runSaveNow() {
             if (!window.__gdRuntimeReady || !window.__gdGameStarted)
                 return;
             try {
@@ -930,16 +1703,36 @@ window.__gdProxyTarget = function(input) {
                     Module._gd_request_save();
             } catch (e) { say('[persist] save failed: ' + e); }
         }
-        setInterval(scheduleSave, 10000);
+        function scheduleSave(immediate) {
+            if (!window.__gdRuntimeReady || !window.__gdGameStarted)
+                return;
+            if (!immediate && !document.hidden && typeof requestIdleCallback === 'function') {
+                requestIdleCallback(runSaveNow, { timeout: 1500 });
+            } else {
+                runSaveNow();
+            }
+        }
+        window.__gdResetSaveTimer = function() {
+            if (gdSaveTimer) clearInterval(gdSaveTimer);
+            var sec = Math.max(15, Number((window.__gdSettings && window.__gdSettings.autosaveSec) || 30));
+            gdSaveTimer = setInterval(function() { scheduleSave(false); }, sec * 1000);
+        };
+        window.__gdResetSaveTimer();
         document.addEventListener('visibilitychange', function() {
-            if (document.hidden) scheduleSave();
+            if (document.hidden) scheduleSave(true);
         });
-        window.addEventListener('pagehide', scheduleSave);
+        window.addEventListener('pagehide', function() { scheduleSave(true); });
 
+        var gdProgTimer = null;
         function gdProgressTick() {
 
-            if (!window.__gdLoadStarted || gdProgDone)
+            if (!window.__gdLoadStarted || gdProgDone) {
+                if (gdProgDone && gdProgTimer) {
+                    clearInterval(gdProgTimer);
+                    gdProgTimer = null;
+                }
                 return;
+            }
 
             if (!gdAssetsFell) {
 
@@ -971,7 +1764,7 @@ window.__gdProxyTarget = function(input) {
             }
         }
 
-        setInterval(gdProgressTick, 200);
+        gdProgTimer = setInterval(gdProgressTick, 200);
 
         document.addEventListener(
             'visibilitychange',
@@ -992,6 +1785,8 @@ window.__gdProxyTarget = function(input) {
             var primed = false;
 
             function tick(now) {
+                if (window.__gdGotFrame)
+                    return;
 
                 if (now - lastT >= 500) {
 
@@ -1023,6 +1818,7 @@ window.__gdProxyTarget = function(input) {
                             window.__gdGotFrame = true;
 
                             setProgress(100);
+                            return;
                         }
                     } else if (!primed) {
 
@@ -1537,7 +2333,29 @@ window.__gdProxyTarget = function(input) {
             resetProgress();
 
             window.__gdInputReady = true;
-            document.getElementById('canvas').focus({ preventScroll: true });
+            var mainCanvas = document.getElementById('canvas');
+            try {
+                var bootCfg = window.__gdSettings || {};
+                var sc = Number(bootCfg.resScale) || 1;
+                if (mainCanvas) {
+                    if (sc > 0 && sc < 1) {
+                        mainCanvas.width = Math.max(480, Math.round(1920 * sc));
+                        mainCanvas.height = Math.max(270, Math.round(1080 * sc));
+                    }
+                    if (bootCfg.pixelatedScale) mainCanvas.classList.add('pixelated');
+                }
+                if (bootCfg.frameMode === 'fast') {
+                    Module.gdForceFast = true;
+                }
+                if (bootCfg.renderCache === false && location.search.indexOf('rendercache=0') < 0) {
+                    try {
+                        var u = new URL(location.href);
+                        u.searchParams.set('rendercache', '0');
+                        history.replaceState(null, '', u.pathname + u.search + u.hash);
+                    } catch (e) {}
+                }
+            } catch (e) {}
+            if (mainCanvas) mainCanvas.focus({ preventScroll: true });
             if (window.__gdAckFocus) window.__gdAckFocus();
 
             function loadModule() {
@@ -1593,6 +2411,20 @@ window.__gdProxyTarget = function(input) {
         (function() {
 
             const el = document.getElementById('canvas');
+            var cachedRect = null;
+            function getCanvasRect() {
+                if (!cachedRect || cachedRect.width <= 0 || cachedRect.height <= 0) {
+                    cachedRect = el ? el.getBoundingClientRect() : { left: 0, top: 0, right: 1920, bottom: 1080, width: 1920, height: 1080 };
+                }
+                return cachedRect;
+            }
+            function invalidateRect() { cachedRect = null; }
+            window.addEventListener('resize', invalidateRect, { passive: true });
+            window.addEventListener('orientationchange', invalidateRect, { passive: true });
+            document.addEventListener('fullscreenchange', invalidateRect, { passive: true });
+            if (typeof ResizeObserver !== 'undefined' && el) {
+                try { new ResizeObserver(invalidateRect).observe(el); } catch (e) {}
+            }
 
             const WM_MOUSEMOVE = 0x200,
                 WM_LBUTTONDOWN = 0x201,
@@ -1610,19 +2442,19 @@ window.__gdProxyTarget = function(input) {
 
                 var r;
 
-                if (!ready() || !el)
+                if (!ready() || !el || window.__gdSettingsOpen)
                     return false;
 
                 if (
                     e.target &&
                     e.target.closest &&
                     e.target.closest(
-                        '#console,#start,#loadFly,a,button,input,textarea,select'
+                        '#console,#start,#loadFly,#gd-settings-overlay,a,button,input,textarea,select'
                     )
                 )
                     return false;
 
-                r = el.getBoundingClientRect();
+                r = getCanvasRect();
 
                 return (
                     e.clientX >= r.left &&
@@ -1634,14 +2466,16 @@ window.__gdProxyTarget = function(input) {
 
             function pos(e) {
 
-                const r = el.getBoundingClientRect();
+                const r = getCanvasRect();
+                const cw = (el && el.width) || 1920;
+                const ch = (el && el.height) || 1080;
 
                 const x = Math.max(
                     0,
                     Math.min(
-                        1919,
+                        cw - 1,
                         Math.round(
-                            (e.clientX - r.left) * 1920 / r.width
+                            (e.clientX - r.left) * cw / r.width
                         )
                     )
                 );
@@ -1649,9 +2483,9 @@ window.__gdProxyTarget = function(input) {
                 const y = Math.max(
                     0,
                     Math.min(
-                        1079,
+                        ch - 1,
                         Math.round(
-                            (e.clientY - r.top) * 1080 / r.height
+                            (e.clientY - r.top) * ch / r.height
                         )
                     )
                 );
@@ -1792,12 +2626,18 @@ window.__gdProxyTarget = function(input) {
                 }
             );
 
+            var lastHoverMove = 0;
             window.addEventListener(
                 'mousemove',
                 function(e) {
 
-                    if (!ready())
+                    if (!ready() || window.__gdSettingsOpen)
                         return;
+
+                    var now = performance.now();
+                    if (!(e.buttons & 7) && (now - lastHoverMove) < 10)
+                        return;
+                    lastHoverMove = now;
 
                     var q = Module.gdInputQueue;
 
@@ -1825,7 +2665,8 @@ window.__gdProxyTarget = function(input) {
                             l
                         ]);
                     }
-                }
+                },
+                { passive: true }
             );
 
             window.addEventListener(
@@ -1880,7 +2721,9 @@ window.__gdProxyTarget = function(input) {
             el.addEventListener(
                 'mousedown',
                 function() {
-                    el.focus();
+                    if (document.activeElement !== el) {
+                        try { el.focus({ preventScroll: true }); } catch (_) {}
+                    }
                 }
             );
 
@@ -1936,8 +2779,32 @@ window.__gdProxyTarget = function(input) {
             Module.gdKeyState =
                 new Uint8Array(256);
 
+            window.__gdReleaseAllInputs = function() {
+                gdButtonsDown = 0;
+                try {
+                    if (Module && Module.gdKeyState && Module.gdInputQueue) {
+                        for (var k = 0; k < 256; k++) {
+                            if (Module.gdKeyState[k]) {
+                                Module.gdKeyState[k] = 0;
+                                Module.gdInputQueue.push([0x101, k, -1073741823]);
+                            }
+                        }
+                        Module.gdInputQueue.push([0x202, 0, (Module.gdCursorPos[0] & 0xffff) | (Module.gdCursorPos[1] << 16)]);
+                    }
+                } catch (e) {}
+            };
+
             function keyEvent(e, down) {
 
+                if (window.__gdSettingsOpen)
+                    return;
+
+                if (
+                    e.target &&
+                    e.target.closest &&
+                    e.target.closest('#gd-settings-overlay,input,textarea,select')
+                )
+                    return;
 
                 if (!ready())
                     return;
@@ -2079,17 +2946,30 @@ window.__gdProxyTarget = function(input) {
             }
 
             var el = document.getElementById('canvas');
+            var tCachedRect = null;
+            function getTouchRect() {
+                if (!tCachedRect || tCachedRect.width <= 0 || tCachedRect.height <= 0) {
+                    tCachedRect = el ? el.getBoundingClientRect() : { left: 0, top: 0, width: 1920, height: 1080 };
+                }
+                return tCachedRect;
+            }
+            function invalidateTouchRect() { tCachedRect = null; }
+            window.addEventListener('resize', invalidateTouchRect, { passive: true });
+            window.addEventListener('orientationchange', invalidateTouchRect, { passive: true });
+            document.addEventListener('fullscreenchange', invalidateTouchRect, { passive: true });
 
             function tPos(t) {
 
-                var r = el.getBoundingClientRect();
+                var r = getTouchRect();
+                var cw = (el && el.width) || 1920;
+                var ch = (el && el.height) || 1080;
 
                 var x = Math.max(
                     0,
                     Math.min(
-                        1919,
+                        cw - 1,
                         Math.round(
-                            (t.clientX - r.left) * 1920 / r.width
+                            (t.clientX - r.left) * cw / r.width
                         )
                     )
                 );
@@ -2097,9 +2977,9 @@ window.__gdProxyTarget = function(input) {
                 var y = Math.max(
                     0,
                     Math.min(
-                        1079,
+                        ch - 1,
                         Math.round(
-                            (t.clientY - r.top) * 1080 / r.height
+                            (t.clientY - r.top) * ch / r.height
                         )
                     )
                 );
@@ -2119,14 +2999,14 @@ window.__gdProxyTarget = function(input) {
 
             function tOK(e) {
 
-                if (window.__gdInputReady !== true)
+                if (window.__gdInputReady !== true || window.__gdSettingsOpen)
                     return false;
 
                 if (
                     e.target &&
                     e.target.closest &&
                     e.target.closest(
-                        '#console,#start,#loadFly,button,input,textarea,select'
+                        '#console,#start,#loadFly,#gd-settings-overlay,button,input,textarea,select'
                     )
                 )
                     return false;
@@ -2161,7 +3041,7 @@ window.__gdProxyTarget = function(input) {
                         }
 
                         try {
-                            el.focus();
+                            if (document.activeElement !== el) el.focus({ preventScroll: true });
                         } catch (_) {}
 
                         e.preventDefault();
@@ -2270,6 +3150,591 @@ window.__gdProxyTarget = function(input) {
 
         })();
     
+  </script>
+  <script>
+        (function() {
+            var REAL_GD_TITLE = 'Geometry Dash WASM';
+            var REAL_GD_ICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%230038d8'/%3E%3Cstop offset='55%25' stop-color='%230074f0'/%3E%3Cstop offset='100%25' stop-color='%2300b4ff'/%3E%3C/linearGradient%3E%3ClinearGradient id='cube' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%2390ff00'/%3E%3Cstop offset='100%25' stop-color='%233cd800'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='6' y='6' width='244' height='244' rx='46' fill='url(%23bg)' stroke='%2300164a' stroke-width='10'/%3E%3Crect x='44' y='44' width='168' height='168' rx='6' fill='url(%23cube)' stroke='%23000' stroke-width='14'/%3E%3Crect x='74' y='76' width='38' height='38' fill='%2300ffff' stroke='%23000' stroke-width='11'/%3E%3Crect x='144' y='76' width='38' height='38' fill='%2300ffff' stroke='%23000' stroke-width='11'/%3E%3Crect x='72' y='142' width='112' height='34' fill='%2300ffff' stroke='%23000' stroke-width='11'/%3E%3C/svg%3E";
+
+            var CLOAK_PRESETS = {
+                classroom: {
+                    title: 'Classes',
+                    icon: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='4' y='10' width='56' height='44' rx='6' fill='%230f9d58' stroke='%23f4b400' stroke-width='5'/%3E%3Ccircle cx='32' cy='27' r='6' fill='%23fff'/%3E%3Cpath d='M20 43c0-6 5-9 12-9s12 3 12 9' fill='%23fff'/%3E%3Crect x='36' y='46' width='14' height='4' rx='1' fill='%23f4b400'/%3E%3C/svg%3E"
+                },
+                docs: {
+                    title: 'Untitled document - Google Docs',
+                    icon: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M14 6h24l14 14v38a4 4 0 0 1-4 4H14a4 4 0 0 1-4-4V10a4 4 0 0 1 4-4z' fill='%234285f4'/%3E%3Cpath d='M38 6v14h14' fill='%23a1c2fa'/%3E%3Crect x='18' y='28' width='28' height='4' rx='2' fill='%23fff'/%3E%3Crect x='18' y='37' width='28' height='4' rx='2' fill='%23fff'/%3E%3Crect x='18' y='46' width='18' height='4' rx='2' fill='%23fff'/%3E%3C/svg%3E"
+                },
+                drive: {
+                    title: 'My Drive - Google Drive',
+                    icon: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpolygon points='22,10 42,10 58,38 38,38' fill='%23fbbc04'/%3E%3Cpolygon points='6,38 16,54 50,54 58,38' fill='%234285f4'/%3E%3Cpolygon points='22,10 6,38 16,54 32,27' fill='%230f9d58'/%3E%3C/svg%3E"
+                },
+                canvas: {
+                    title: 'Dashboard',
+                    icon: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23e13f2b'/%3E%3Ccircle cx='32' cy='32' r='18' fill='none' stroke='%23fff' stroke-width='6' stroke-dasharray='8 6'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%23fff'/%3E%3C/svg%3E"
+                },
+                khan: {
+                    title: 'Dashboard | Khan Academy',
+                    icon: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpolygon points='32,4 56,18 56,46 32,60 8,46 8,18' fill='%2314bf96'/%3E%3Ccircle cx='32' cy='24' r='6' fill='%23fff'/%3E%3Cpath d='M20 35c0 8 5 14 12 14s12-6 12-14' fill='%23fff'/%3E%3C/svg%3E"
+                }
+            };
+
+            function getCfg() {
+                return window.__gdSettings || window.__gdLoadSettings();
+            }
+
+            function setFaviconHref(href) {
+                var link = document.getElementById('gd-favicon');
+                if (!link) {
+                    link = document.createElement('link');
+                    link.id = 'gd-favicon';
+                    link.rel = 'icon';
+                    document.head.appendChild(link);
+                }
+                link.href = href;
+            }
+
+            function applyCloak(c) {
+                if (c.cloakEnabled) {
+                    var preset = CLOAK_PRESETS[c.cloakPreset] || CLOAK_PRESETS.classroom;
+                    var title = (c.cloakTitle && c.cloakTitle.trim()) || preset.title;
+                    var icon = (c.cloakIcon && c.cloakIcon.trim()) || preset.icon;
+                    document.title = title;
+                    setFaviconHref(icon);
+                } else {
+                    document.title = REAL_GD_TITLE;
+                    setFaviconHref(REAL_GD_ICON);
+                }
+            }
+
+            function applyAudioMute(muted) {
+                try {
+                    if (window.Module && window.Module.__gdAudio && window.Module.__gdAudio.master) {
+                        var ctx = window.Module.__gdAudio.ctx;
+                        var gain = window.Module.__gdAudio.master.gain;
+                        if (ctx && gain) {
+                            gain.setValueAtTime(muted ? 0 : 1, ctx.currentTime);
+                        }
+                    }
+                } catch (e) {}
+            }
+
+            function applyLiveOptimizations(c) {
+                var canvas = document.getElementById('canvas');
+                if (canvas) {
+                    canvas.classList.toggle('pixelated', !!c.pixelatedScale);
+                }
+                if (window.Module) {
+                    window.Module.gdForceFast = c.frameMode === 'fast';
+                }
+                if (window.__gdResetSaveTimer) window.__gdResetSaveTimer();
+                applyAudioMute(!!c.muteAudio);
+            }
+
+            // Apply initial cloak and optimizations right away
+            var initialCfg = getCfg();
+            applyCloak(initialCfg);
+            applyLiveOptimizations(initialCfg);
+
+            document.addEventListener('visibilitychange', function() {
+                var c = getCfg();
+                if (c.muteOnHidden) {
+                    applyAudioMute(document.hidden ? true : !!c.muteAudio);
+                }
+            });
+
+            var overlay = document.getElementById('gd-settings-overlay');
+            if (!overlay) return;
+
+            var closeBtn = document.getElementById('gds-close-btn');
+            var tabs = overlay.querySelectorAll('.gds-tab');
+            var panes = overlay.querySelectorAll('.gds-pane');
+            var statFps = document.getElementById('gds-stat-fps');
+            var statRes = document.getElementById('gds-stat-res');
+            var statProxy = document.getElementById('gds-stat-proxy');
+            var statCache = document.getElementById('gds-stat-cache');
+            var reloadBanner = document.getElementById('gds-reload-banner');
+            var saveReloadBtn = document.getElementById('gds-save-reload');
+            var optMsg = document.getElementById('gds-opt-msg');
+            var ngStatus = document.getElementById('gds-ng-status');
+            var panicScreen = document.getElementById('gd-panic-screen');
+
+            var bootScale = Number(initialCfg.resScale) || 1;
+            var bootWebgl = [initialCfg.webglFast, initialCfg.preserveBuffer !== false, !!initialCfg.desync, initialCfg.renderCache].join('|');
+
+            var elRes = document.getElementById('gds-res-scale');
+            var elFrame = document.getElementById('gds-frame-mode');
+            var elPixel = document.getElementById('gds-pixelated');
+            var elPreserve = document.getElementById('gds-preserve-buffer');
+            var elWebgl = document.getElementById('gds-webgl-fast');
+            var elDesync = document.getElementById('gds-desync');
+            var elCache = document.getElementById('gds-render-cache');
+            var elBg = document.getElementById('gds-bg-saver');
+            var elAuto = document.getElementById('gds-autosave-sec');
+            var elMute = document.getElementById('gds-mute-audio');
+            var elMuteHidden = document.getElementById('gds-mute-hidden');
+
+            var elProxyMode = document.getElementById('gds-proxy-mode');
+            var elAutoFail = document.getElementById('gds-auto-failsafe');
+            var elBlockHtml = document.getElementById('gds-block-html');
+            var elMaxMb = document.getElementById('gds-max-song-mb');
+            var elCustomProxy = document.getElementById('gds-custom-proxy');
+
+            var elPanicMode = document.getElementById('gds-panic-mode');
+            var elPanicRecord = document.getElementById('gds-panic-record');
+            var elPanicWindow = document.getElementById('gds-panic-window');
+            var elPanicAction = document.getElementById('gds-panic-action');
+            var elPanicUrl = document.getElementById('gds-panic-url');
+
+            var elCloakOn = document.getElementById('gds-cloak-enabled');
+            var elCloakPreset = document.getElementById('gds-cloak-preset');
+            var elCloakTitle = document.getElementById('gds-cloak-title');
+            var elCloakIcon = document.getElementById('gds-cloak-icon');
+
+            function showNote(el, text, isErr) {
+                if (!el) return;
+                el.textContent = text;
+                el.className = isErr ? 'gds-note err' : 'gds-note';
+            }
+
+            function syncUiFromCfg() {
+                var c = getCfg();
+                elRes.value = String(c.resScale || 1);
+                elFrame.value = c.frameMode || 'vsync';
+                elPixel.checked = !!c.pixelatedScale;
+                elPreserve.checked = c.preserveBuffer !== false;
+                elWebgl.checked = !!c.webglFast;
+                elDesync.checked = !!c.desync;
+                elCache.checked = c.renderCache !== false;
+                elBg.checked = !!c.bgCpuSaver;
+                elAuto.value = String(c.autosaveSec || 30);
+                elMute.checked = !!c.muteAudio;
+                elMuteHidden.checked = c.muteOnHidden !== false;
+
+                elProxyMode.value = c.proxyMode || 'stealth';
+                elAutoFail.checked = c.autoFailsafe !== false;
+                elBlockHtml.checked = c.blockHtmlFilter !== false;
+                elMaxMb.value = String(c.maxSongMb || 0);
+                elCustomProxy.value = c.customProxyBase || '';
+
+                elPanicMode.value = c.panicMode || 'esc_double';
+                elPanicRecord.classList.toggle('hide', elPanicMode.value !== 'custom');
+                elPanicRecord.textContent = 'Key: ' + (c.panicCustomKey || 'Backquote');
+                elPanicWindow.value = String(c.panicWindowMs || 450);
+                elPanicAction.value = c.panicAction || 'redirect';
+                elPanicUrl.value = c.panicUrl || 'https://classroom.google.com';
+
+                elCloakOn.checked = !!c.cloakEnabled;
+                elCloakPreset.value = c.cloakPreset || 'classroom';
+                elCloakTitle.value = c.cloakTitle || (CLOAK_PRESETS[c.cloakPreset] ? CLOAK_PRESETS[c.cloakPreset].title : 'Classes');
+                elCloakIcon.value = c.cloakIcon || '';
+
+                var needsReload = (Number(c.resScale) || 1) !== bootScale || [c.webglFast, c.preserveBuffer !== false, !!c.desync, c.renderCache].join('|') !== bootWebgl;
+                reloadBanner.classList.toggle('hide', !needsReload);
+                updateStats();
+            }
+
+            function updateStats() {
+                var c = getCfg();
+                var canvas = document.getElementById('canvas');
+                var fps = window.__gdFpsMetrics ? window.__gdFpsMetrics.fps : 0;
+                statFps.textContent = fps > 0 ? (fps + ' FPS') : 'Booting';
+                statRes.textContent = canvas ? (canvas.width + 'x' + canvas.height) : '1920x1080';
+                statProxy.textContent = c.proxyMode === 'stealth' ? 'Stealth + Failsafe' : (c.proxyMode === 'standard' ? 'Standard Proxy' : 'Public Relay');
+                var rs = window.Module && window.Module.gdRenderStats;
+                statCache.textContent = rs ? (rs.matrixSkipped + ' skipped') : (c.renderCache !== false ? 'Enabled' : 'Off');
+            }
+
+            var statsTimer = null;
+            function toggleSettings(forceOpen) {
+                var open = typeof forceOpen === 'boolean' ? forceOpen : !overlay.classList.contains('open');
+                window.__gdSettingsOpen = open;
+                overlay.classList.toggle('open', open);
+                if (open) {
+                    if (window.__gdReleaseAllInputs) window.__gdReleaseAllInputs();
+                    syncUiFromCfg();
+                    if (statsTimer) clearInterval(statsTimer);
+                    statsTimer = setInterval(updateStats, 500);
+                } else {
+                    if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+                    var canvas = document.getElementById('canvas');
+                    if (canvas) try { canvas.focus({ preventScroll: true }); } catch (e) {}
+                }
+            }
+            window.__gdToggleSettings = toggleSettings;
+
+            for (var ti = 0; ti < tabs.length; ti++) {
+                (function(btn) {
+                    btn.addEventListener('click', function() {
+                        var id = btn.getAttribute('data-tab');
+                        for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle('active', tabs[i] === btn);
+                        for (var j = 0; j < panes.length; j++) panes[j].classList.toggle('active', panes[j].getAttribute('data-pane') === id);
+                    });
+                })(tabs[ti]);
+            }
+
+            closeBtn.addEventListener('click', function() { toggleSettings(false); });
+            overlay.addEventListener('click', function(e) {
+                if (e.target === overlay) toggleSettings(false);
+            });
+
+            function updateCfg(patch) {
+                var next = Object.assign({}, getCfg(), patch);
+                window.__gdSaveSettings(next);
+                applyLiveOptimizations(next);
+                syncUiFromCfg();
+            }
+
+            elRes.addEventListener('change', function() { updateCfg({ resScale: Number(elRes.value) || 1 }); });
+            elFrame.addEventListener('change', function() { updateCfg({ frameMode: elFrame.value }); });
+            elPixel.addEventListener('change', function() { updateCfg({ pixelatedScale: elPixel.checked }); });
+            elPreserve.addEventListener('change', function() { updateCfg({ preserveBuffer: elPreserve.checked }); });
+            elWebgl.addEventListener('change', function() { updateCfg({ webglFast: elWebgl.checked, noAA: elWebgl.checked, noAlpha: elWebgl.checked }); });
+            elDesync.addEventListener('change', function() { updateCfg({ desync: elDesync.checked }); });
+            elCache.addEventListener('change', function() { updateCfg({ renderCache: elCache.checked }); });
+            elBg.addEventListener('change', function() { updateCfg({ bgCpuSaver: elBg.checked }); });
+            elAuto.addEventListener('change', function() { updateCfg({ autosaveSec: Number(elAuto.value) || 30 }); });
+            elMute.addEventListener('change', function() { updateCfg({ muteAudio: elMute.checked }); });
+            elMuteHidden.addEventListener('change', function() { updateCfg({ muteOnHidden: elMuteHidden.checked }); });
+
+            document.getElementById('gds-preset-balanced').addEventListener('click', function() {
+                updateCfg({ resScale: 1, frameMode: 'vsync', webglFast: true, noAA: true, noAlpha: true, preserveBuffer: true, desync: false, pixelatedScale: false, renderCache: true, bgCpuSaver: true, autosaveSec: 30 });
+                showNote(optMsg, 'Applied Balanced Anti-Flicker preset.', false);
+            });
+            document.getElementById('gds-preset-chromebook').addEventListener('click', function() {
+                updateCfg({ resScale: 0.6667, frameMode: 'vsync', webglFast: true, noAA: true, noAlpha: true, preserveBuffer: true, desync: false, pixelatedScale: true, renderCache: true, bgCpuSaver: true, autosaveSec: 30 });
+                showNote(optMsg, 'Applied School Chromebook Boost (720p + Smooth VSync + Anti-Flicker).', false);
+            });
+            document.getElementById('gds-preset-potato').addEventListener('click', function() {
+                updateCfg({ resScale: 0.5, frameMode: 'cap45', webglFast: true, noAA: true, noAlpha: true, preserveBuffer: true, desync: false, pixelatedScale: true, renderCache: true, bgCpuSaver: true, autosaveSec: 60 });
+                showNote(optMsg, 'Applied Potato Ultra Low-Lag preset (540p + 45 FPS cap + Anti-Flicker).', false);
+            });
+            document.getElementById('gds-preset-max').addEventListener('click', function() {
+                updateCfg({ resScale: 1, frameMode: 'fast', webglFast: false, noAA: false, noAlpha: false, preserveBuffer: true, desync: false, pixelatedScale: false, renderCache: true, bgCpuSaver: false, autosaveSec: 15 });
+                showNote(optMsg, 'Applied Max Quality + FastFrame preset.', false);
+            });
+
+            saveReloadBtn.addEventListener('click', function() {
+                try { if (window.Module && window.Module._gd_request_save) window.Module._gd_request_save(); } catch (e) {}
+                setTimeout(function() { location.reload(); }, 180);
+            });
+
+            document.getElementById('gds-trim-ram').addEventListener('click', function() {
+                var cleared = 0;
+                if (window.gdLogRaw && window.gdLogRaw.length) {
+                    cleared = window.gdLogRaw.length;
+                    window.gdLogRaw.length = 0;
+                }
+                try { if (window.Module && window.Module._gd_log_set) window.Module._gd_log_set(0); } catch (e) {}
+                showNote(optMsg, 'Trimmed ' + cleared + ' buffered log entries from memory.', false);
+            });
+            document.getElementById('gds-save-now').addEventListener('click', function() {
+                try {
+                    if (window.Module && window.Module._gd_request_save) window.Module._gd_request_save();
+                    showNote(optMsg, 'Saved game progress to browser storage.', false);
+                } catch (e) {
+                    showNote(optMsg, 'Game not booted yet — progress saves automatically once loaded.', false);
+                }
+            });
+
+            // Newgrounds & Proxy Settings
+            elProxyMode.addEventListener('change', function() { updateCfg({ proxyMode: elProxyMode.value }); });
+            elAutoFail.addEventListener('change', function() { updateCfg({ autoFailsafe: elAutoFail.checked }); });
+            elBlockHtml.addEventListener('change', function() { updateCfg({ blockHtmlFilter: elBlockHtml.checked }); });
+            elMaxMb.addEventListener('change', function() { updateCfg({ maxSongMb: Number(elMaxMb.value) || 0 }); });
+            document.getElementById('gds-save-proxy').addEventListener('click', function() {
+                updateCfg({ customProxyBase: elCustomProxy.value.trim() });
+                showNote(ngStatus, elCustomProxy.value.trim() ? 'Custom backup proxy saved.' : 'Using built-in stealth proxy.', false);
+            });
+
+            function parseSongResponse(raw) {
+                var trimmed = String(raw || '').trim();
+                if (!trimmed || trimmed === '-1' || trimmed === '-2' || /^error/i.test(trimmed)) return null;
+                var parts = trimmed.split('~|~');
+                var map = {};
+                for (var i = 0; i < parts.length - 1; i += 2) map[parts[i]] = parts[i + 1];
+                if (!map['10']) return null;
+                var url = map['10'];
+                try { url = decodeURIComponent(url); } catch (e) {}
+                return { id: map['1'] || '', title: map['2'] || ('Song ' + (map['1'] || '')), artist: map['4'] || 'Newgrounds', sizeMb: map['5'] || '', url: url };
+            }
+            function writeFsRecursive(fs, fullPath, bytes) {
+                var parts = fullPath.split('/');
+                var dir = '';
+                for (var i = 1; i < parts.length - 1; i++) {
+                    dir += '/' + parts[i];
+                    try { fs.stat(dir); } catch (e) { fs.mkdir(dir); }
+                }
+                fs.writeFile(fullPath, bytes);
+            }
+            function saveToIndexedDb(relKey, bytes) {
+                return new Promise(function(resolve) {
+                    try {
+                        var req = indexedDB.open('gdwasm_saves', 1);
+                        req.onupgradeneeded = function() { if (!req.result.objectStoreNames.contains('files')) req.result.createObjectStore('files'); };
+                        req.onerror = function() { resolve(false); };
+                        req.onsuccess = function() {
+                            var db = req.result;
+                            try {
+                                var tx = db.transaction('files', 'readwrite');
+                                tx.objectStore('files').put(bytes, relKey);
+                                tx.oncomplete = function() { db.close(); resolve(true); };
+                                tx.onerror = function() { db.close(); resolve(false); };
+                            } catch (e) { db.close(); resolve(false); }
+                        };
+                    } catch (e) { resolve(false); }
+                });
+            }
+
+            function fetchSongMetaAndBytes(rawInput) {
+                var m = String(rawInput || '').trim().match(/(\d{1,10})/);
+                if (!m) return Promise.reject(new Error('Enter a numeric Newgrounds Song ID (e.g. 467339).'));
+                var id = m[1];
+                showNote(ngStatus, 'Resolving song #' + id + ' via failsafe proxy...', false);
+                return fetch('/__proxy?url=' + encodeURIComponent('https://www.boomlings.com/database/getGJSongInfo.php'), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: 'songID=' + encodeURIComponent(id) + '&secret=Wmfd2893gb7'
+                }).then(function(r) {
+                    if (!r.ok) throw new Error('Lookup failed (HTTP ' + r.status + ')');
+                    return r.text();
+                }).then(function(txt) {
+                    var meta = parseSongResponse(txt) || { id: id, title: 'Song ' + id, artist: 'Newgrounds', sizeMb: '', url: 'https://geometrydashcontent.b-cdn.net/songs/' + id + '.mp3' };
+                    showNote(ngStatus, 'Fetching "' + meta.title + '" by ' + meta.artist + '...', false);
+                    return fetch('/__proxy?url=' + encodeURIComponent(meta.url)).then(function(r2) {
+                        if (!r2.ok) throw new Error('Audio download failed (HTTP ' + r2.status + ')');
+                        var src = r2.headers.get('x-proxy-source') || 'failsafe';
+                        return r2.arrayBuffer().then(function(ab) {
+                            return { meta: meta, bytes: new Uint8Array(ab), source: src };
+                        });
+                    });
+                });
+            }
+
+            document.getElementById('gds-ng-preload').addEventListener('click', function() {
+                var val = document.getElementById('gds-ng-id').value;
+                fetchSongMetaAndBytes(val).then(function(out) {
+                    var id = out.meta.id;
+                    if (window.Module && window.Module.FS) {
+                        try {
+                            writeFsRecursive(window.Module.FS, '/AppData/Local/GeometryDash/' + id + '.mp3', out.bytes);
+                            writeFsRecursive(window.Module.FS, '/Resources/songs/' + id + '.mp3', out.bytes);
+                        } catch (e) {}
+                    }
+                    return Promise.all([
+                        saveToIndexedDb('AppData/Local/GeometryDash/' + id + '.mp3', out.bytes),
+                        saveToIndexedDb('songs/' + id + '.mp3', out.bytes)
+                    ]).then(function() {
+                        showNote(ngStatus, 'Preloaded "' + out.meta.title + '" (' + (out.bytes.byteLength / 1048576).toFixed(2) + ' MB via ' + out.source + ') into GD!', false);
+                    });
+                }).catch(function(err) {
+                    showNote(ngStatus, err && err.message ? err.message : 'Song test failed.', true);
+                });
+            });
+
+            document.getElementById('gds-ng-dl').addEventListener('click', function() {
+                var val = document.getElementById('gds-ng-id').value;
+                fetchSongMetaAndBytes(val).then(function(out) {
+                    var blob = new Blob([out.bytes], { type: 'audio/mpeg' });
+                    var url = URL.createObjectURL(blob);
+                    var a = document.createElement('a');
+                    a.href = url;
+                    a.download = (out.meta.id + ' - ' + out.meta.title).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') + '.mp3';
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    setTimeout(function() { URL.revokeObjectURL(url); }, 10000);
+                    showNote(ngStatus, 'Downloaded "' + a.download + '" via ' + out.source + '.', false);
+                }).catch(function(err) {
+                    showNote(ngStatus, err && err.message ? err.message : 'Download failed.', true);
+                });
+            });
+
+            document.getElementById('gds-ng-clear').addEventListener('click', function() {
+                try {
+                    var req = indexedDB.open('gdwasm_saves', 1);
+                    req.onsuccess = function() {
+                        var db = req.result;
+                        if (!db.objectStoreNames.contains('files')) { db.close(); return; }
+                        var tx = db.transaction('files', 'readwrite');
+                        var store = tx.objectStore('files');
+                        var cur = store.openCursor();
+                        var removed = 0;
+                        cur.onsuccess = function() {
+                            var entry = cur.result;
+                            if (!entry) return;
+                            if (/\.mp3$/i.test(String(entry.key))) {
+                                store.delete(entry.key);
+                                removed++;
+                            }
+                            entry.continue();
+                        };
+                        tx.oncomplete = function() {
+                            db.close();
+                            showNote(ngStatus, 'Cleared ' + removed + ' cached MP3 song(s) from storage.', false);
+                        };
+                    };
+                } catch (e) {
+                    showNote(ngStatus, 'Could not clear song cache.', true);
+                }
+            });
+
+            // Panic Key Settings & Global Trigger
+            var recordingPanic = false;
+            elPanicMode.addEventListener('change', function() { updateCfg({ panicMode: elPanicMode.value }); });
+            elPanicWindow.addEventListener('change', function() { updateCfg({ panicWindowMs: Number(elPanicWindow.value) || 450 }); });
+            elPanicAction.addEventListener('change', function() { updateCfg({ panicAction: elPanicAction.value }); });
+            elPanicRecord.addEventListener('click', function() {
+                recordingPanic = true;
+                elPanicRecord.textContent = 'Press any key...';
+            });
+
+            function normalizeUrl(u) {
+                var s = String(u || '').trim();
+                if (!s) return 'https://classroom.google.com';
+                if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
+                return s;
+            }
+            document.getElementById('gds-panic-save').addEventListener('click', function() {
+                updateCfg({ panicUrl: normalizeUrl(elPanicUrl.value) });
+            });
+            var presets = overlay.querySelectorAll('.gds-panic-preset');
+            for (var pi = 0; pi < presets.length; pi++) {
+                (function(btn) {
+                    btn.addEventListener('click', function() {
+                        var u = btn.getAttribute('data-url');
+                        updateCfg({ panicUrl: u });
+                    });
+                })(presets[pi]);
+            }
+
+            function executePanic() {
+                var c = getCfg();
+                applyAudioMute(true);
+                if (window.__gdReleaseAllInputs) window.__gdReleaseAllInputs();
+                applyCloak(Object.assign({}, c, { cloakEnabled: true }));
+                if (panicScreen) panicScreen.classList.add('on');
+                if (c.panicAction === 'blank') {
+                    overlay.classList.remove('open');
+                    window.__gdSettingsOpen = false;
+                    return;
+                }
+                var dest = normalizeUrl(c.panicUrl);
+                try {
+                    if (window.top && window.top !== window.self) {
+                        window.top.location.replace(dest);
+                        return;
+                    }
+                } catch (e) {}
+                try {
+                    window.location.replace(dest);
+                } catch (e2) {
+                    window.location.href = dest;
+                }
+            }
+            document.getElementById('gds-panic-test').addEventListener('click', executePanic);
+
+            // Tab Cloak Settings
+            elCloakOn.addEventListener('change', function() {
+                var c = Object.assign({}, getCfg(), { cloakEnabled: elCloakOn.checked });
+                window.__gdSaveSettings(c);
+                applyCloak(c);
+                syncUiFromCfg();
+            });
+            elCloakPreset.addEventListener('change', function() {
+                var p = elCloakPreset.value;
+                var presetTitle = CLOAK_PRESETS[p] ? CLOAK_PRESETS[p].title : elCloakTitle.value;
+                var c = Object.assign({}, getCfg(), { cloakPreset: p, cloakTitle: presetTitle, cloakIcon: '' });
+                window.__gdSaveSettings(c);
+                applyCloak(c);
+                syncUiFromCfg();
+            });
+            document.getElementById('gds-cloak-apply').addEventListener('click', function() {
+                var c = Object.assign({}, getCfg(), {
+                    cloakEnabled: true,
+                    cloakPreset: elCloakPreset.value,
+                    cloakTitle: elCloakTitle.value.trim() || 'Classes',
+                    cloakIcon: elCloakIcon.value.trim()
+                });
+                window.__gdSaveSettings(c);
+                applyCloak(c);
+                syncUiFromCfg();
+            });
+            document.getElementById('gds-cloak-reset').addEventListener('click', function() {
+                var c = Object.assign({}, getCfg(), { cloakEnabled: false });
+                window.__gdSaveSettings(c);
+                applyCloak(c);
+                syncUiFromCfg();
+            });
+
+            // Capture-phase global hotkeys: O (Web Settings) + Panic Key (Esc+Esc default)
+            var lastEscTime = 0;
+            window.addEventListener('keydown', function(e) {
+                if (recordingPanic) {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                    recordingPanic = false;
+                    if (e.code && e.code !== 'KeyO') {
+                        updateCfg({ panicMode: 'custom', panicCustomKey: e.code });
+                    } else {
+                        syncUiFromCfg();
+                    }
+                    return;
+                }
+
+                var c = getCfg();
+                var inTextInput = e.target && e.target.closest && e.target.closest('input,textarea,select');
+
+                // Panic triggers (work globally)
+                if (c.panicMode === 'esc_double' && e.code === 'Escape' && !e.repeat) {
+                    var now = performance.now();
+                    if (now - lastEscTime <= (Number(c.panicWindowMs) || 450)) {
+                        lastEscTime = 0;
+                        e.preventDefault();
+                        e.stopImmediatePropagation();
+                        executePanic();
+                        return;
+                    }
+                    lastEscTime = now;
+                } else if (c.panicMode === 'shift_esc' && e.code === 'Escape' && e.shiftKey && !e.repeat) {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                    executePanic();
+                    return;
+                } else if (c.panicMode === 'backtick' && e.code === 'Backquote' && !inTextInput && !e.repeat) {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                    executePanic();
+                    return;
+                } else if (c.panicMode === 'custom' && c.panicCustomKey && e.code === c.panicCustomKey && !inTextInput && !e.repeat) {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                    executePanic();
+                    return;
+                }
+
+                // Single Esc closes Panic blank overlay or Web Settings if open
+                if (e.code === 'Escape' && !e.repeat) {
+                    if (panicScreen && panicScreen.classList.contains('on')) {
+                        panicScreen.classList.remove('on');
+                        applyAudioMute(!!c.muteAudio);
+                        applyCloak(c);
+                    } else if (window.__gdSettingsOpen) {
+                        e.preventDefault();
+                        e.stopImmediatePropagation();
+                        toggleSettings(false);
+                        return;
+                    }
+                }
+
+                // O key toggles Web Settings mid-game (unless typing inside an HTML field)
+                if (!e.repeat && !inTextInput && !e.ctrlKey && !e.metaKey && !e.altKey && (e.code === 'KeyO' || e.key === 'o' || e.key === 'O')) {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                    toggleSettings();
+                }
+            }, true);
+        })();
   </script>
 </body>
 </html>

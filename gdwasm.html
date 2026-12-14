@@ -800,7 +800,7 @@ window.__gdProxyTarget = function(input) {
       <div class="gds-header">
         <div class="gds-title-wrap">
           <h2 class="gds-title">Web Settings</h2>
-          <span class="gds-badge">Press O</span>
+          <span class="gds-badge">Press Tab+O</span>
           <span class="gds-hint">Esc resumes game &bull; Esc+Esc triggers Panic</span>
         </div>
         <button id="gds-close-btn" class="gds-close" type="button">Resume (Esc)</button>
@@ -3667,14 +3667,19 @@ window.__gdProxyTarget = function(input) {
                 syncUiFromCfg();
             });
 
-            // Capture-phase global hotkeys: O (Web Settings) + Panic Key (Esc+Esc default)
+            // Capture-phase global hotkeys: Tab+O (Web Settings) + Panic Key (Esc+Esc default)
             var lastEscTime = 0;
+            var tabHeld = false;
+            window.addEventListener('blur', function() { tabHeld = false; });
+            window.addEventListener('keyup', function(e) {
+                if (e.code === 'Tab' || e.key === 'Tab') tabHeld = false;
+            }, true);
             window.addEventListener('keydown', function(e) {
                 if (recordingPanic) {
                     e.preventDefault();
                     e.stopImmediatePropagation();
                     recordingPanic = false;
-                    if (e.code && e.code !== 'KeyO') {
+                    if (e.code) {
                         updateCfg({ panicMode: 'custom', panicCustomKey: e.code });
                     } else {
                         syncUiFromCfg();
@@ -3684,6 +3689,13 @@ window.__gdProxyTarget = function(input) {
 
                 var c = getCfg();
                 var inTextInput = e.target && e.target.closest && e.target.closest('input,textarea,select');
+
+                if (e.code === 'Tab' || e.key === 'Tab') {
+                    tabHeld = true;
+                    if (!window.__gdSettingsOpen && !inTextInput) {
+                        e.preventDefault();
+                    }
+                }
 
                 // Panic triggers (work globally)
                 if (c.panicMode === 'esc_double' && e.code === 'Escape' && !e.repeat) {
@@ -3727,8 +3739,8 @@ window.__gdProxyTarget = function(input) {
                     }
                 }
 
-                // O key toggles Web Settings mid-game (unless typing inside an HTML field)
-                if (!e.repeat && !inTextInput && !e.ctrlKey && !e.metaKey && !e.altKey && (e.code === 'KeyO' || e.key === 'o' || e.key === 'O')) {
+                // Tab+O toggles Web Settings mid-game without blocking typing 'O' in GD search bars
+                if (tabHeld && !e.repeat && !inTextInput && !e.ctrlKey && !e.metaKey && !e.altKey && (e.code === 'KeyO' || e.key === 'o' || e.key === 'O')) {
                     e.preventDefault();
                     e.stopImmediatePropagation();
                     toggleSettings();
